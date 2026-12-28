@@ -168,12 +168,37 @@ def _split_flow(inner):
     return parts
 
 
+def _strip_comment(text):
+    quote = None
+    escaped = False
+    for i, ch in enumerate(text):
+        if quote == '"' and escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                # Doubled single quotes are handled by the next quote.
+                quote = None
+        elif ch in ("'", '"') and (i == 0 or text[i - 1] in " \t[{,:"):
+            # A quote only opens at a value boundary; an apostrophe inside
+            # a plain scalar (don't) must not swallow a trailing comment.
+            quote = ch
+        elif ch == "#" and (i == 0 or text[i - 1].isspace()):
+            return text[:i].rstrip()
+    return text
+
+
 def _scalar(text, warnings, line):
-    t = text.strip()
+    t = _strip_comment(text.strip())
     if t == "" or t in ("~", "null", "Null", "NULL"):
         return None
     if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"'):
-        return t[1:-1]
+        if t[0] == "'":
+            return t[1:-1].replace("''", "'")
+        return re.sub(r'\\(.)', lambda m: {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}.get(m.group(1), m.group(0)), t[1:-1])
     if t.startswith("&") or t.startswith("*"):
         warnings.append(
             "line %d: %s (anchors/aliases)" % (line, _WARNING_UNSUPPORTED))
@@ -245,18 +270,29 @@ def _parse_block(lines, idx, indent, warnings):
     return _scalar(lines[idx][1], warnings, lines[idx][2]), idx + 1
 
 
-def _consume_literal(lines, idx, indent, warnings):
+def _consume_literal(lines, idx, indent, warnings, style):
     """Consume a | or > literal block as one string."""
     chunks = []
     base_indent = None
+    previous_line = None
     while idx < len(lines) and lines[idx][0] > indent:
         if base_indent is None:
             base_indent = lines[idx][0]
         if lines[idx][0] < base_indent:
             break
+        if previous_line is not None:
+            chunks.extend([""] * (lines[idx][2] - previous_line - 1))
         chunks.append(lines[idx][1])
+        previous_line = lines[idx][2]
         idx += 1
-    return "\n".join(chunks), idx
+    if style == "|":
+        return "\n".join(chunks), idx
+    result = ""
+    for i, chunk in enumerate(chunks):
+        if i:
+            result += "\n" if not chunk or not chunks[i - 1] else " "
+        result += chunk
+    return result.replace("\n\n", "\n"), idx
 
 
 def _parse_map(lines, idx, indent, warnings, first_entry=None):
@@ -279,18 +315,26 @@ def _parse_map(lines, idx, indent, warnings, first_entry=None):
 
 
 def _map_value(lines, idx, indent, rest, line_no, warnings):
+    rest = _strip_comment(rest).strip()
     if rest in ("|", ">", "|-", ">-", "|+", ">+"):
         if idx < len(lines) and lines[idx][0] > indent:
-            return _consume_literal(lines, idx, indent, warnings)
+            return _consume_literal(lines, idx, indent, warnings, rest[0])
         return "", idx
     if rest == "":
-        if idx < len(lines) and lines[idx][0] > indent:
+        if idx < len(lines) and (lines[idx][0] > indent or
+                                 (lines[idx][0] == indent and _looks_like_list_item(lines[idx][1]))):
             value, idx = _parse_block(lines, idx, lines[idx][0], warnings)
             return value, idx
         return None, idx
     if rest.startswith("&") or rest.startswith("*") or rest.startswith("!"):
         warnings.append("line %d: %s" % (line_no, _WARNING_UNSUPPORTED))
         return rest, idx
+    if not rest.startswith(("'", '"', "[", "{")):
+        while (idx < len(lines) and lines[idx][0] > indent
+               and not _looks_like_map_entry(lines[idx][1])
+               and not _looks_like_list_item(lines[idx][1])):
+            rest += " " + lines[idx][1]
+            idx += 1
     return _scalar(rest, warnings, line_no), idx
 
 
@@ -356,7 +400,7 @@ def parse_yaml_subset(block_text, base_line=1):
 def extract_md_frontmatter(text):
     """Extract a --- fenced frontmatter block. Returns (data, key_lines,
     start_line, warnings) or None when there is no frontmatter."""
-    lines = text.splitlines()
+    lines = text.lstrip("\ufeff").splitlines()
     if not lines or lines[0].strip() != "---":
         return None
     end = None
@@ -404,7 +448,7 @@ def lint_frontmatter(data, key_lines, path, start_line=1):
 
     # missing-required
     for key in REQUIRED_KEYS:
-        if key not in data or data[key] in (None, ""):
+        if key not in data or data[key] is None or (isinstance(data[key], str) and not data[key].strip()):
             findings.append(_finding(
                 path, start_line, "missing-required", SEVERITY_ERROR,
                 "Required key '%s' is missing or empty." % key,
@@ -488,5 +532,16 @@ def lint_frontmatter(data, key_lines, path, start_line=1):
                                 path, key_lines.get("hooks", start_line),
                                 "unknown-hook-event", SEVERITY_ERROR,
                                 msg, fix))
+
+        hook_maps = [hooks] if isinstance(hooks, dict) else hooks if isinstance(hooks, list) else []
+        for entry in hook_maps:
+            if isinstance(entry, dict):
+                for event, value in entry.items():
+                    if not isinstance(value, list):
+                        findings.append(_finding(
+                            path, key_lines.get("hooks", start_line), "bad-type",
+                            SEVERITY_WARNING, "Hook event '%s' should be a list, got %s."
+                            % (event, type(value).__name__),
+                            "Change the value of '%s' to a list." % event))
 
     return findings
