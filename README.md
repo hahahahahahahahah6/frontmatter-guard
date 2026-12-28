@@ -1,7 +1,6 @@
 # frontmatter-guard
 
-A semantic linter for Claude Code skill/plugin frontmatter — and, since v0.2,
-a manifest auditor for `.claude-plugin/plugin.json`. Catches the silent
+A semantic linter for Claude Code skill/plugin frontmatter and a manifest auditor for `.claude-plugin/plugin.json`. Catches the silent
 mistakes the official validator waves through.
 
 ## The problem
@@ -28,10 +27,10 @@ through.
 
 frontmatter-guard closes both gaps:
 
-- **v1 — frontmatter vocabulary:** it knows the real key vocabulary and the
+- **Frontmatter vocabulary:** it knows the real key vocabulary and the
   real hook event list, and tells you — with `file:line`, a rule name, and a
   fix suggestion — when something you wrote does nothing.
-- **v2 — manifest audit (new):** for every `.claude-plugin/plugin.json` it
+- **Manifest audit:** for every `.claude-plugin/plugin.json` it
   audits the manifest's identity and capability claims against what is
   actually on disk — name impersonation, declared permissions vs. real
   hook/script capabilities, undeclared hooks, missing provenance — and emits
@@ -54,6 +53,9 @@ frontmatter-guard check .claude/ --strict
 
 # audit a plugin directory (frontmatter + manifest layers)
 frontmatter-guard check ./my-plugin
+
+# read markdown or a JSON manifest from standard input
+cat SKILL.md | frontmatter-guard check -
 
 # machine-readable output for CI (includes the manifest verdict)
 frontmatter-guard check . --format json
@@ -87,13 +89,13 @@ frontmatter-guard: manifest verdict: fail
 ```
 
 Exit codes are CI-ready: exit `1` when any error-level finding exists (or any
-warning under `--strict`); exit `0` when clean; exit `2` on usage errors. A
+warning under `--strict`); exit `0` when clean; exit `2` on usage errors or when no scannable files are found. A
 `fail` manifest verdict always means at least one error-level finding, so it
 fails the build on its own.
 
 ## Rules
 
-### Frontmatter (v1)
+### Frontmatter
 
 | Rule | Severity | What it catches |
 |------|----------|-----------------|
@@ -104,7 +106,7 @@ fails the build on its own.
 | `bad-type` | warning | Value of the wrong type (`hooks:` as a string, `name:` as a number, …). |
 | `parse-warning` | warning | Frontmatter uses YAML beyond the supported subset — the file is still linted, not crashed. |
 
-### Manifest audit (v2, `.claude-plugin/plugin.json` only)
+### Manifest audit (`.claude-plugin/plugin.json` only)
 
 | Rule | Severity | What it catches |
 |------|----------|-----------------|
@@ -118,10 +120,16 @@ fails the build on its own.
 The manifest verdict rolls the findings up: `pass` (clean), `review`
 (warnings only), `fail` (any error).
 
-Scans `*.md` frontmatter (`---` fences) and `plugin.json` files. The built-in
-YAML parser is stdlib-only and covers the shapes frontmatter actually uses:
-scalars, block maps/sequences, inline flow collections, literal blocks.
-Anything fancier gets a warning, never an exception.
+Scans `*.md` and `*.markdown` frontmatter (`---` fences) and `plugin.json`
+files in directories; explicit `.json` files are also accepted. Repeated
+paths and symlinks to the same file are counted once. Use `-` for standard
+input: content beginning with `{` is treated as JSON; otherwise it is treated
+as markdown, with a warning if frontmatter is missing.
+
+The built-in YAML parser is stdlib-only and covers scalars, block maps and
+sequences (including sequences at the same indentation as their key), inline
+comments and flow collections, and literal and folded block scalars. Anything
+fancier gets a warning, never an exception.
 
 ## How it differs
 
@@ -131,8 +139,8 @@ Anything fancier gets a warning, never an exception.
   something?" Unknown keys sail through the official check silently; they
   fail here. And the official check is neither a working guarantee nor a
   security guarantee: non-strict validate exits `0` on broken skills, and it
-  never looks at whether the manifest's claims match reality. The v2 manifest
-  layer is a second dimension on top of the v1 frontmatter dimension —
+  never looks at whether the manifest's claims match reality. The manifest
+  layer is a second dimension on top of the frontmatter dimension —
   identity and capability claims audited against disk.
 - **vs damson/skill-lint:** that project is a CI action doing structural
   checks on skills. frontmatter-guard is a local, stdlib-only CLI doing
@@ -168,7 +176,7 @@ repos:
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 51 tests, stdlib only
+python3 -m unittest discover -s tests   # 69 tests, stdlib only
 ```
 
 ## License
