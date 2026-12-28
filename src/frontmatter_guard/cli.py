@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 
 from . import __version__
@@ -19,7 +20,7 @@ from .schema import (
     lint_frontmatter,
 )
 
-SCAN_EXTENSIONS = (".md",)
+SCAN_EXTENSIONS = (".md", ".markdown")
 SCAN_FILENAMES = ("plugin.json",)
 
 # Verdict ordering for aggregation: the worst one wins.
@@ -42,7 +43,7 @@ def iter_target_files(path):
                                 ".venv", "venv", "dist", "build")]
         for name in sorted(files):
             full = os.path.join(root, name)
-            if name.endswith(SCAN_EXTENSIONS) or name in SCAN_FILENAMES:
+            if name.lower().endswith(SCAN_EXTENSIONS) or name == "plugin.json":
                 yield full
 
 
@@ -53,7 +54,7 @@ def lint_file(path):
     path is a .claude-plugin/plugin.json, otherwise None.
     """
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        with open(path, "r", encoding="utf-8-sig") as handle:
             text = handle.read()
     except (OSError, UnicodeDecodeError) as exc:
         return ([{
@@ -65,14 +66,22 @@ def lint_file(path):
             "fix": "Check file permissions and encoding (UTF-8 expected).",
         }], None)
 
+    return lint_text(text, path)
+
+
+def lint_text(text, path, stdin=False):
+    if stdin:
+        text = text.lstrip("\ufeff")  # keep line numbers intact
     findings = []
     verdict = None
     name = os.path.basename(path)
+    is_markdown = (not text.lstrip("\ufeff \t\r\n").startswith("{") if stdin
+                   else name.lower().endswith(SCAN_EXTENSIONS))
 
-    if name.endswith(".md"):
+    if is_markdown:
         extracted = extract_md_frontmatter(text)
         if extracted is None:
-            if name == "SKILL.md":
+            if stdin or name.lower() in ("skill.md", "skill.markdown"):
                 findings.append({
                     "file": path,
                     "line": 1,
@@ -118,12 +127,15 @@ def lint_file(path):
             "message": "Top-level JSON value must be an object.",
             "fix": "Make the top level a JSON object with plugin keys.",
         }], None)
-    key_lines = {key: 1 for key in data}
+    key_lines = {}
+    for key in data:
+        match = re.search(re.escape(json.dumps(key, ensure_ascii=False)) + r"\s*:", text)
+        key_lines[key] = text.count("\n", 0, match.start()) + 1 if match else 1
     findings.extend(lint_frontmatter(data, key_lines, path, start_line=1))
 
     # v2: manifest audit for .claude-plugin/plugin.json -- identity and
     # capability claims checked against what is actually on disk.
-    if os.path.basename(os.path.dirname(os.path.abspath(path))) \
+    if not stdin and name == "plugin.json" and os.path.basename(os.path.dirname(os.path.abspath(path))) \
             == ".claude-plugin":
         manifest_findings, verdict = audit_manifest_file(path)
         findings.extend(manifest_findings)
@@ -143,10 +155,24 @@ def check_targets(targets):
     findings = []
     files = []
     verdicts = []
+    seen = set()
     for target in targets:
+        if target == "-":
+            if "<stdin>" not in seen:
+                seen.add("<stdin>")
+                files.append("<stdin>")
+                file_findings, verdict = lint_text(sys.stdin.read().lstrip("\ufeff"), "<stdin>", stdin=True)
+                findings.extend(file_findings)
+            continue
         if not os.path.exists(target):
             return None, ["no such file or directory: %s" % target]
+        if os.path.isfile(target) and not target.lower().endswith(SCAN_EXTENSIONS + (".json",)):
+            return None, ["unsupported file extension: %s" % target]
         for path in iter_target_files(target):
+            identity = os.path.realpath(path)
+            if identity in seen:
+                continue
+            seen.add(identity)
             files.append(path)
             file_findings, verdict = lint_file(path)
             findings.extend(file_findings)
@@ -228,6 +254,10 @@ def main(argv=None):
         print(format_json(files, findings, verdict))
     else:
         print(format_text(files, findings, verdict))
+
+    if not files:
+        print("frontmatter-guard: error: no scannable files found", file=sys.stderr)
+        return 2
 
     error_count = sum(1 for f in findings
                       if f["severity"] == SEVERITY_ERROR)
