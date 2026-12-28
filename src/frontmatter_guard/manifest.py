@@ -150,7 +150,7 @@ def _discover_hooks(plugin_root):
     if os.path.isfile(hooks_json):
         present = True
         try:
-            with open(hooks_json, "r", encoding="utf-8") as handle:
+            with open(hooks_json, "r", encoding="utf-8-sig") as handle:
                 data = json.load(handle)
             commands.extend(_collect_commands(data))
         except (OSError, ValueError):
@@ -305,7 +305,7 @@ def audit_manifest_file(plugin_json_path):
     with verdict "fail".
     """
     try:
-        with open(plugin_json_path, "r", encoding="utf-8") as handle:
+        with open(plugin_json_path, "r", encoding="utf-8-sig") as handle:
             manifest = json.load(handle)
     except (OSError, ValueError) as exc:
         return ([_finding(
@@ -321,4 +321,17 @@ def audit_manifest_file(plugin_json_path):
     # plugin.json lives at <root>/.claude-plugin/plugin.json
     plugin_root = os.path.dirname(os.path.dirname(
         os.path.abspath(plugin_json_path)))
-    return audit_manifest(manifest, plugin_json_path, plugin_root)
+    findings, verdict = audit_manifest(manifest, plugin_json_path, plugin_root)
+    # Audit findings tied to an existing manifest field point to that field.
+    with open(plugin_json_path, "r", encoding="utf-8-sig") as handle:
+        text = handle.read()
+    fields = {"impersonating-name": "name", "typosquat-name": "name",
+              "over-declared-permissions": "permissions",
+              "undeclared-capability": "permissions", "undeclared-hooks": "hooks"}
+    for finding in findings:
+        key = fields.get(finding["rule"])
+        if key:
+            match = re.search(re.escape(json.dumps(key)) + r"\s*:", text)
+            if match:
+                finding["line"] = text.count("\n", 0, match.start()) + 1
+    return findings, verdict
